@@ -1,41 +1,41 @@
 name: Check Gold Price
 
 on:
-  schedule:
-    # اجرا در دقیقه‌های 0، 20 و 40 در هر ساعت
-    - cron: '0,20,40 * * * *'
-  workflow_dispatch: # امکان اجرای دستی برای تست
+  workflow_dispatch:
+    inputs:
+      items:
+        description: "JSON array of requested price items"
+        required: false
+        default: '["gold_18k","sekeh_emami","nim_rob","usd"]'
+        type: string
+      source:
+        description: "Trigger source (admin_panel, telegram_button, telegram_msg, cron_smart)"
+        required: false
+        default: "manual"
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  run-bot:
+  fetch-price:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: "3.11"
 
       - name: Install dependencies
-        run: |
-          python -m pkg_resources || pip install --upgrade pip
-          pip install -r requirements.txt
+        run: python -m pip install --upgrade pip requests
 
-      - name: Run script
+      - name: Run price checker
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python bot.py
-
-      - name: Commit and push if price changed
-        run: |
-          git config --global user.name "GitHub Actions Bot"
-          git config --global user.email "actions@github.com"
-          git status
-          git add last_price.txt prices.json
-          git diff --staged --quiet || (git commit -m "Update prices and cache [skip ci]" && git push)
+          REQUESTED_ITEMS: ${{ inputs.items || '["gold_18k","sekeh_emami","nim_rob","usd"]' }}
+          TRIGGER_SOURCE: ${{ inputs.source || 'manual' }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python check_price.py
