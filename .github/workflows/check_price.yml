@@ -4,18 +4,24 @@ on:
   workflow_dispatch:
     inputs:
       items:
-        description: "JSON array of requested price items"
-        required: false
-        default: '["gold_18k","sekeh_emami","nim_rob","usd"]'
         type: string
+        required: false
+        default: '[]'
+      sources_json:
+        type: string
+        required: false
+        default: '[]'
+      template:
+        type: string
+        required: false
+        default: ''
       source:
-        description: "Trigger source (admin_panel, telegram_button, telegram_msg, cron_smart)"
-        required: false
-        default: "manual"
         type: string
+        required: false
+        default: 'manual'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   fetch-price:
@@ -30,12 +36,24 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip requests
+        run: python -m pip install --upgrade pip requests beautifulsoup4
 
       - name: Run price checker
         env:
-          REQUESTED_ITEMS: ${{ inputs.items || '["gold_18k","sekeh_emami","nim_rob","usd"]' }}
-          TRIGGER_SOURCE: ${{ inputs.source || 'manual' }}
+          REQUESTED_ITEMS: ${{ inputs.items }}
+          SOURCES_JSON: ${{ inputs.sources_json }}
+          MESSAGE_TEMPLATE: ${{ inputs.template }}
+          TRIGGER_SOURCE: ${{ inputs.source }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
         run: python check_price.py
+
+      - name: Save last prices for trend comparison
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain data/last_prices.json)" ]; then
+            git add data/last_prices.json
+            git commit -m "chore: update last_prices.json"
+            git push
+          fi
