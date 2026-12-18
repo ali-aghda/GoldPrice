@@ -8,18 +8,34 @@ import requests
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-SOURCES_RAW = os.getenv("SOURCES_JSON", "[]")
-TEMPLATE_RAW = os.getenv("MESSAGE_TEMPLATE", "")
+WORKER_CONFIG_URL = os.getenv("WORKER_CONFIG_URL", "").strip()
+WORKER_ADMIN_KEY = os.getenv("WORKER_ADMIN_KEY", "").strip()
 SOURCE = os.getenv("TRIGGER_SOURCE", "manual")
 
 HISTORY_PATH = Path("data/last_prices.json")
-DEFAULT_TEMPLATE = "📊 گزارش لحظه‌ای بازار\n🕒 زمان: {{time}}\n\n{{items}}\n\nمنبع اجرا: {{source}}"
+DEFAULT_TEMPLATE = "🚨 گزارش تغییرات بازار طلا و ارز\n\n{{items}}"
+
+
+def fetch_remote_config() -> dict:
+    if WORKER_CONFIG_URL and WORKER_ADMIN_KEY:
+        resp = requests.get(
+            WORKER_CONFIG_URL,
+            headers={"x-admin-key": WORKER_ADMIN_KEY},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    raw_sources = os.getenv("SOURCES_JSON", "[]")
+    return {
+        "sources": json.loads(raw_sources or "[]"),
+        "messageTemplate": os.getenv("MESSAGE_TEMPLATE", DEFAULT_TEMPLATE),
+    }
 
 
 def parse_number(text: str) -> float | None:
     trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    cleaned = text.translate(trans)
-    cleaned = re.sub(r"[^\d.]", "", cleaned.replace(",", ""))
+    cleaned = re.sub(r"[^\d.]", "", text.translate(trans).replace(",", ""))
     if not cleaned:
         return None
     try:
@@ -28,46 +44,36 @@ def parse_number(text: str) -> float | None:
         return None
 
 
-def format_toman(num_val: float) -> str:
-    # تبدیل ریال به تومان (یک صفر کمتر)
-    toman_val = num_val / 10.0
-    if toman_val.is_integer():
-        return f"{int(toman_val):,}"
-    return f"{toman_val:,.1f}"
-
-
-def extract_value(url: str, selector: str) -> tuple[str, float | None]:
+def extract_toman(url: str, selector: str) -> tuple[str, float | None]:
     if not url or not selector:
         return "تنظیم نشده", None
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
-    }
-    resp = requests.get(url, headers=headers, timeout=25)
+    resp = requests.get(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
+        timeout=25,
+    )
     resp.raise_for_status()
-
     soup = BeautifulSoup(resp.text, "html.parser")
     el = soup.select_one(selector)
-
-    # اگر کلاس وضعیت تغییر کند (مثلاً v4-hl__s--down)، تلاش مجدد با سلکتور عمومی‌تر
     if not el and "v4-hl__s--" in selector:
-        fallback_selector = re.sub(r"\.v4-hl__s--[a-zA-Z0-9_-]+", "", selector)
-        el = soup.select_one(fallback_selector)
-
+        el = soup.select_one(re.sub(r"\.v4-hl__s--[a-zA-Z0-9_-]+", "", selector))
     if not el:
-        raise RuntimeError(f"Selector not found on {url}: {selector}")
+        raise RuntimeError(f"Selector not found: {selector}")
 
     raw_text = " ".join(el.get_text(" ", strip=True).split())
     num_val = parse_number(raw_text)
     if num_val is None:
-        raise RuntimeError(f"Could not parse number from '{raw_text}' ({url})")
+        raise RuntimeError(f"Invalid number: {raw_text}")
 
     toman_val = num_val / 10.0
-    return format_toman(num_val), toman_val
+    toman_text = f"{int(toman_val):,}" if toman_val.is_integer() else f"{toman_val:,.1f}"
+    return toman_text, toman_val
 
 
 def load_history() -> dict[str, float]:
@@ -84,41 +90,54 @@ def save_history(data: dict[str, float]) -> None:
     HISTORY_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def trend_indicator(key: str, current_toman: float | None, history: dict[str, float]) -> str:
-    if current_toman is None:
-        return "⚫ ▬"
-    prev = history.get(key)
-    if prev is None:
-        return "⚫ ▬"
-    if current_toman > prev:
-        return "🟢 ▲"
-    if current_toman < prev:
-        return "🔴 ▼"
-    return "⚫ ▬"
+def trend_badge(key: str, current_val: float | None, history: dict[str, float]) -> str:
+    if current_val is None or key not in history:
+        return ""
+    if current_val > history[key]:
+        return " 🟢 ⬆️"
+    if current_val < history[key]:
+        return " 🔴 ⬇️"
+    return " ⚫ ▬"
+
+
+def item_emoji(label: str, key: str) -> str:
+    text = f"{label} {key}".lower()
+    if any(w in text for w in ["دلار", "usd", "dollar"]):
+        return "💵"
+    if any(w in text for w in ["یورو", "eur", "euro"]):
+        return "💶"
+    if any(w in text for w in ["پوند", "gbp", "pound"]):
+        return "💷"
+    if any(w in text for w in ["درهم", "aed", "dirham"]):
+        return "🇦🇪"
+    if any(w in text for w in ["لیر", "try", "lira"]):
+        return "🇹🇷"
+    if any(w in text for w in ["سکه", "sekeh", "coin"]):
+        return "🪙"
+    if any(w in text for w in ["تتر", "usdt", "بیت", "btc", "crypto"]):
+        return "💎"
+    if any(w in text for w in ["طلا", "gold", "۱۸", "18"]):
+        return "🥇"
+    return "🔹"
 
 
 def main() -> None:
-    try:
-        sources = json.loads(SOURCES_RAW)
-    except Exception as exc:
-        raise RuntimeError(f"Invalid SOURCES_JSON: {exc}") from exc
-
+    cfg = fetch_remote_config()
+    sources = cfg.get("sources") or []
     history = load_history()
-    item_lines = []
+    blocks = []
     errors = []
 
     for src in sources:
         if src.get("enabled") is False:
             continue
         key = str(src.get("key") or src.get("label") or "item")
-        label = str(src.get("label") or key)
-        url = str(src.get("url") or "").strip()
-        selector = str(src.get("selector") or "").strip()
-
+        label = str(src.get("label") or key).strip()
         try:
-            toman_text, toman_val = extract_value(url, selector)
-            badge = trend_indicator(key, toman_val, history)
-            item_lines.append(f"{badge} {label}: {toman_text} تومان")
+            toman_text, toman_val = extract_toman(str(src.get("url") or ""), str(src.get("selector") or ""))
+            emoji = item_emoji(label, key)
+            badge = trend_badge(key, toman_val, history)
+            blocks.append(f"{emoji} {label} :\n{toman_text}{badge}")
             if toman_val is not None:
                 history[key] = toman_val
         except Exception as exc:
@@ -126,15 +145,14 @@ def main() -> None:
             print(f"[ERROR] {key}: {exc}")
 
     save_history(history)
-
-    if not item_lines and errors:
+    if not blocks and errors:
         raise RuntimeError("All sources failed: " + " | ".join(errors))
 
     iran_now = datetime.now(timezone(timedelta(hours=3, minutes=30))).strftime("%Y/%m/%d - %H:%M")
-    tpl = TEMPLATE_RAW.strip() or DEFAULT_TEMPLATE
+    tpl = (cfg.get("messageTemplate") or DEFAULT_TEMPLATE).strip()
     message = (
         tpl.replace("{{time}}", iran_now)
-        .replace("{{items}}", "\n".join(item_lines) if item_lines else "موردی یافت نشد")
+        .replace("{{items}}", "\n\n".join(blocks))
         .replace("{{source}}", SOURCE)
     )
 
