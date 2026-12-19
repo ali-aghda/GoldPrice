@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -84,7 +85,6 @@ def build_selector_candidates(selector: str) -> list[str]:
 
     add(selector)
 
-    # حذف کلاس‌های جهت‌نما و هایلایت که مدام تغییر می‌کنند
     no_trend = re.sub(
         r"\.(?:v4-up|v4-dn|v4-eq|v4-hl__s--[a-zA-Z0-9_-]+|up|dn|down)",
         "",
@@ -92,11 +92,9 @@ def build_selector_candidates(selector: str) -> list[str]:
     )
     add(no_trend)
 
-    # حذف nth-of-type از انتهای سلکتور یا بخش‌های میانی
     no_nth = re.sub(r":nth-of-type\(\d+\)", "", no_trend)
     add(no_nth)
 
-    # تلاش برای یافتن کارت KPI/Hero با ایندکس بدون وابستگی به کلاس‌های فرعی
     kpi_match = re.search(r"a\.v4-kpi:nth-of-type\((\d+)\)", selector)
     if kpi_match:
         idx = kpi_match.group(1)
@@ -181,6 +179,29 @@ def trend_badge(key: str, current_val: float, history: dict[str, float]) -> str:
     return " ⚫ ▬"
 
 
+def send_telegram_message(text: str, retries: int = 4) -> None:
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHAT_ID,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            with requests.Session() as session:
+                session.headers.update({"Connection": "close"})
+                resp = session.post(url, json=payload, timeout=25)
+                resp.raise_for_status()
+                return
+        except Exception as exc:
+            last_exc = exc
+            wait_sec = attempt * 2
+            print(f"[WARN] Telegram send attempt {attempt}/{retries} failed: {exc}; retrying in {wait_sec}s...")
+            time.sleep(wait_sec)
+    raise last_exc
+
+
 def main() -> None:
     cfg = fetch_remote_config()
     sources = cfg.get("sources") or []
@@ -231,12 +252,7 @@ def main() -> None:
         .replace("{{source}}", SOURCE)
     )
 
-    resp = requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": True},
-        timeout=25,
-    )
-    resp.raise_for_status()
+    send_telegram_message(message)
 
     if errors:
         print(f"[WARN] Completed with {len(errors)} source error(s): " + " | ".join(errors))
