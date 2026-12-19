@@ -21,14 +21,21 @@ def fetch_remote_config() -> dict:
         resp = requests.get(
             WORKER_CONFIG_URL,
             headers={"x-admin-key": WORKER_ADMIN_KEY},
-            timeout=20,
+            timeout=25,
         )
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("sources"):
+            return data
 
     raw_sources = os.getenv("SOURCES_JSON", "[]")
+    try:
+        parsed_sources = json.loads(raw_sources or "[]")
+    except Exception:
+        parsed_sources = []
+
     return {
-        "sources": json.loads(raw_sources or "[]"),
+        "sources": parsed_sources if isinstance(parsed_sources, list) else [],
         "messageTemplate": os.getenv("MESSAGE_TEMPLATE", DEFAULT_TEMPLATE),
     }
 
@@ -36,7 +43,7 @@ def fetch_remote_config() -> dict:
 def parse_number(text: str) -> float | None:
     trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
     cleaned = re.sub(r"[^\d.]", "", text.translate(trans).replace(",", ""))
-    if not cleaned:
+    if not cleaned or cleaned == ".":
         return None
     try:
         return float(cleaned)
@@ -44,36 +51,110 @@ def parse_number(text: str) -> float | None:
         return None
 
 
-def extract_toman(url: str, selector: str) -> tuple[str, float | None]:
-    if not url or not selector:
-        return "تنظیم نشده", None
+def detect_emoji(label: str, key: str, explicit_emoji: str = "") -> str:
+    if explicit_emoji and explicit_emoji.strip():
+        return explicit_emoji.strip()
+    text = f"{label} {key}".lower()
+    if any(w in text for w in ["usd", "dollar", "دلار"]):
+        return "💵"
+    if any(w in text for w in ["eur", "euro", "یورو"]):
+        return "💶"
+    if any(w in text for w in ["gbp", "pound", "پوند"]):
+        return "💷"
+    if any(w in text for w in ["aed", "dirham", "درهم"]):
+        return "🇦🇪"
+    if any(w in text for w in ["try", "lira", "لیر"]):
+        return "🇹🇷"
+    if any(w in text for w in ["btc", "بیت", "bitcoin"]):
+        return "🪙"
+    if any(w in text for w in ["usdt", "تتر", "crypto"]):
+        return "💎"
+    if any(w in text for w in ["gold", "18", "طلا"]):
+        return "🥇"
+    return "🔹"
 
+
+def build_selector_candidates(selector: str) -> list[str]:
+    candidates = []
+
+    def add(s: str) -> None:
+        s = " ".join(s.split()).strip()
+        if s and s not in candidates:
+            candidates.append(s)
+
+    add(selector)
+
+    # حذف کلاس‌های جهت‌نما و هایلایت که مدام تغییر می‌کنند
+    no_trend = re.sub(
+        r"\.(?:v4-up|v4-dn|v4-eq|v4-hl__s--[a-zA-Z0-9_-]+|up|dn|down)",
+        "",
+        selector,
+    )
+    add(no_trend)
+
+    # حذف nth-of-type از انتهای سلکتور یا بخش‌های میانی
+    no_nth = re.sub(r":nth-of-type\(\d+\)", "", no_trend)
+    add(no_nth)
+
+    # تلاش برای یافتن کارت KPI/Hero با ایندکس بدون وابستگی به کلاس‌های فرعی
+    kpi_match = re.search(r"a\.v4-kpi:nth-of-type\((\d+)\)", selector)
+    if kpi_match:
+        idx = kpi_match.group(1)
+        add(f"#v4-home section.v4-kpis a.v4-kpi:nth-of-type({idx}) span.v4-kpi__p")
+        add(f"section.v4-kpis a.v4-kpi:nth-of-type({idx}) .v4-kpi__p")
+
+    return candidates
+
+
+def fetch_soup(url: str, cache: dict[str, BeautifulSoup]) -> BeautifulSoup:
+    if url in cache:
+        return cache[url]
     resp = requests.get(
         url,
         headers={
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            )
+            ),
+            "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
         },
         timeout=25,
     )
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
-    el = soup.select_one(selector)
-    if not el and "v4-hl__s--" in selector:
-        el = soup.select_one(re.sub(r"\.v4-hl__s--[a-zA-Z0-9_-]+", "", selector))
+    cache[url] = soup
+    return soup
+
+
+def extract_value(url: str, selector: str, divisor: float, cache: dict[str, BeautifulSoup]) -> tuple[str, float]:
+    if not url or not selector:
+        raise RuntimeError("Missing url or selector")
+
+    soup = fetch_soup(url, cache)
+    candidates = build_selector_candidates(selector)
+
+    el = None
+    for cand in candidates:
+        try:
+            found = soup.select_one(cand)
+        except Exception:
+            found = None
+        if found:
+            el = found
+            break
+
     if not el:
-        raise RuntimeError(f"Selector not found: {selector}")
+        raise RuntimeError(f"Selector not found after fallbacks: {selector}")
 
     raw_text = " ".join(el.get_text(" ", strip=True).split())
     num_val = parse_number(raw_text)
     if num_val is None:
         raise RuntimeError(f"Invalid number: {raw_text}")
 
-    toman_val = num_val / 10.0
-    toman_text = f"{int(toman_val):,}" if toman_val.is_integer() else f"{toman_val:,.1f}"
-    return toman_text, toman_val
+    safe_divisor = divisor if divisor and divisor > 0 else 1.0
+    converted = num_val / safe_divisor
+    formatted = f"{int(converted):,}" if converted.is_integer() else f"{converted:,.1f}"
+    return formatted, converted
 
 
 def load_history() -> dict[str, float]:
@@ -90,8 +171,8 @@ def save_history(data: dict[str, float]) -> None:
     HISTORY_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def trend_badge(key: str, current_val: float | None, history: dict[str, float]) -> str:
-    if current_val is None or key not in history:
+def trend_badge(key: str, current_val: float, history: dict[str, float]) -> str:
+    if key not in history:
         return ""
     if current_val > history[key]:
         return " 🟢 ⬆️"
@@ -100,51 +181,45 @@ def trend_badge(key: str, current_val: float | None, history: dict[str, float]) 
     return " ⚫ ▬"
 
 
-def item_emoji(label: str, key: str) -> str:
-    text = f"{label} {key}".lower()
-    if any(w in text for w in ["دلار", "usd", "dollar"]):
-        return "💵"
-    if any(w in text for w in ["یورو", "eur", "euro"]):
-        return "💶"
-    if any(w in text for w in ["پوند", "gbp", "pound"]):
-        return "💷"
-    if any(w in text for w in ["درهم", "aed", "dirham"]):
-        return "🇦🇪"
-    if any(w in text for w in ["لیر", "try", "lira"]):
-        return "🇹🇷"
-    if any(w in text for w in ["سکه", "sekeh", "coin"]):
-        return "🪙"
-    if any(w in text for w in ["تتر", "usdt", "بیت", "btc", "crypto"]):
-        return "💎"
-    if any(w in text for w in ["طلا", "gold", "۱۸", "18"]):
-        return "🥇"
-    return "🔹"
-
-
 def main() -> None:
     cfg = fetch_remote_config()
     sources = cfg.get("sources") or []
     history = load_history()
+    soup_cache: dict[str, BeautifulSoup] = {}
+
     blocks = []
     errors = []
 
-    for src in sources:
-        if src.get("enabled") is False:
+    for idx, src in enumerate(sources):
+        if not isinstance(src, dict) or src.get("enabled") is False:
             continue
-        key = str(src.get("key") or src.get("label") or "item")
+        key = str(src.get("key") or f"item_{idx}")
         label = str(src.get("label") or key).strip()
+        emoji = detect_emoji(label, key, str(src.get("emoji") or ""))
+        separator = str(src.get("separator") or "").strip()
+        url = str(src.get("url") or "").strip()
+        selector = str(src.get("selector") or "").strip()
+        divisor_raw = src.get("divisor", 10)
         try:
-            toman_text, toman_val = extract_toman(str(src.get("url") or ""), str(src.get("selector") or ""))
-            emoji = item_emoji(label, key)
-            badge = trend_badge(key, toman_val, history)
-            blocks.append(f"{emoji} {label} :\n{toman_text}{badge}")
-            if toman_val is not None:
-                history[key] = toman_val
+            divisor = float(divisor_raw)
+        except Exception:
+            divisor = 10.0
+
+        try:
+            formatted_val, numeric_val = extract_value(url, selector, divisor, soup_cache)
+            badge = trend_badge(key, numeric_val, history)
+            block = f"{emoji} {label} :\n{formatted_val}{badge}"
+            if separator:
+                block = f"{block}\n{separator}"
+            blocks.append(block)
+            history[key] = numeric_val
+            print(f"[OK] {key} ({label}): {formatted_val} (divisor={divisor})")
         except Exception as exc:
             errors.append(f"{key}: {exc}")
-            print(f"[ERROR] {key}: {exc}")
+            print(f"[ERROR] {key} ({label}): {exc}")
 
     save_history(history)
+
     if not blocks and errors:
         raise RuntimeError("All sources failed: " + " | ".join(errors))
 
@@ -159,9 +234,12 @@ def main() -> None:
     resp = requests.post(
         f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
         json={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": True},
-        timeout=20,
+        timeout=25,
     )
     resp.raise_for_status()
+
+    if errors:
+        print(f"[WARN] Completed with {len(errors)} source error(s): " + " | ".join(errors))
 
 
 if __name__ == "__main__":
